@@ -1,10 +1,10 @@
-# Threat Intelligence NLP — Prototype
+# Threat Intelligence NLP — Automated CVE Vulnerability Triage
 
-An applied deep learning project that reads a plain-English vulnerability description (the kind security researchers write when they disclose a CVE) and automatically tells you **what kind of vulnerability it is**, **how severe it is**, and **which CWE category it belongs to** — all in one shot.
+An applied deep learning project that reads a plain-English vulnerability description (the kind security researchers write when they disclose a CVE) and automatically predicts **CVSS severity** and **CWE category** — all in one shot.
 
 ## The problem we're solving
 
-When a new vulnerability is reported, an analyst usually has to read the description, figure out the attack class (SQL injection? buffer overflow? auth bypass?), guess the severity, and tag it with the right CWE. That's slow, inconsistent, and doesn't scale — the NVD publishes tens of thousands of CVEs every year. We want a model that does this triage automatically from the description text alone.
+When a new vulnerability is reported, an analyst usually has to read the description, determine the severity level, and tag it with the right CWE. That's slow, inconsistent, and doesn't scale — the NVD publishes tens of thousands of CVEs every year. We want a model that does this triage automatically from the description text alone.
 
 ## How the prototype works
 
@@ -12,15 +12,19 @@ The system is split into two halves: a Python ML pipeline that does the actual l
 
 ### The ML pipeline (Python)
 
-1. **Load real data.** We use the official NIST NVD JSON 2.0 feed files. Each yearly file (`nvdcve-2.0-<year>.json`) is dropped into `python/data/raw/` and the loader picks it up automatically — no API calls, no scraping. The years 2023–2026 are already in the repo. From each CVE record we extract the English description plus the ground-truth labels we care about: CVSS base score and severity, attack vector / complexity, impact metrics, and the primary CWE id. Reserved/rejected CVEs are filtered out, and duplicate IDs across files are de-duplicated.
-2. **Clean and tokenize.** Descriptions get normalized (lowercased, stripped of noise, tokenized). We build a vocabulary from the training set, encode each description into a sequence of token ids, and compute class weights so rare vulnerability types don't get drowned out by common ones.
-3. **Train a multi-task model.** Instead of training three separate classifiers (one for type, one for severity, one for CWE), we use **one shared text encoder** with **three small prediction heads** sitting on top. The encoder learns a single representation of the description, and each head turns that representation into one of the three labels. This is more efficient and lets the tasks help each other learn.
-4. **Three encoder choices.** The same multi-task wrapper can plug in any of three encoders, so we can compare them:
-   - **LSTM** — a classic recurrent baseline.
-   - **CNN** — fast convolutional text encoder.
-   - **BERT** — a pretrained transformer; expected to be the strongest.
-5. **Evaluate.** After training we check accuracy, per-class F1, and a full classification report on a held-out test set so we know which model actually generalizes.
-6. **Serve.** The trained models are wrapped in a FastAPI server. It exposes a `/analyze` endpoint: send it a description, and it returns the predicted vulnerability type, severity, and CWE — each with a confidence score. On startup the server also fits a TF-IDF retrieval index over every loaded CVE, so `/analyze` can compare your description against the whole NVD corpus and return the top-K most similar CVEs alongside the prediction. The API auto-discovers **all** available checkpoints (`final_{cnn,lstm,bert}.pt`, falling back to `best_{cnn,lstm,bert}.pt`) and loads them simultaneously. A new `/models` endpoint reports which ones are loaded, and `/analyze` accepts an optional `model` field (`cnn` / `lstm` / `bert` / `ensemble` / `auto`) so callers can pick one, or ensemble all of them by averaging softmax outputs. A `/stats` endpoint exposes dataset aggregates for the dashboard.
+1. **Load real data.** We use the official NIST NVD JSON 2.0 feed files. Each yearly file (`nvdcve-2.0-<year>.json`) is dropped into `server/data/raw/` and the loader picks it up automatically — no API calls, no scraping. The years 2023–2026 are already in the repo (116,288 unique CVEs). From each CVE record we extract the English description plus the ground-truth labels: CVSS base score and severity, and the primary CWE id. Reserved/rejected CVEs are filtered out, and duplicate IDs across files are de-duplicated.
+2. **Clean and tokenize.** Descriptions get normalized (lowercased, stripped of noise, tokenized). We build a vocabulary from the training set (50,000 tokens), encode each description into a sequence of token ids (max length 256), and compute class weights so rare CWE categories don't get drowned out by common ones.
+3. **Train a dual-task model.** Instead of training two separate classifiers (one for severity, one for CWE), we use **one shared text encoder** with **two small prediction heads** sitting on top. The encoder learns a single representation of the description, and each head turns that representation into one of the two labels. This is more efficient and lets the tasks help each other learn.
+4. **Seven encoder choices.** The same dual-task wrapper can plug in any of seven encoders, so we can compare them:
+   - **CNN** — Fast convolutional text encoder (~12M params)
+   - **LSTM** — Bidirectional LSTM with attention (~19M params)
+   - **GRU** — Gated Recurrent Unit (~17M params)
+   - **RCNN** — Recurrent CNN hybrid (~15M params)
+   - **TextGCN** — Graph Convolutional Network (~13M params)
+   - **BERT** — Pretrained transformer `bert-base-uncased` (~110M params)
+   - **SecureBERT** — Security-domain pretrained BERT (~110M params)
+5. **Evaluate.** After training we check accuracy, per-class F1, precision, and recall on a held-out validation set. Best epoch is determined by average accuracy across both tasks.
+6. **Serve.** The trained models are wrapped in a FastAPI server. It exposes a `/analyze` endpoint: send it a description, and it returns the predicted severity and CWE — each with a confidence score. On startup the server also fits a TF-IDF retrieval index over every loaded CVE, so `/analyze` can compare your description against the whole NVD corpus and return the top-K most similar CVEs alongside the prediction. The API auto-discovers **all** available checkpoints (`cnn_best.pt`, `lstm_best.pt`, `gru_best.pt`, `rcnn_best.pt`, `textgcn_best.pt`, `bert_best.pt`, `securebert_best.pt`) and loads them simultaneously. A `/models` endpoint reports which ones are loaded, and `/analyze` accepts an optional `model` field (`cnn` / `lstm` / `gru` / `rcnn` / `textgcn` / `bert` / `securebert` / `ensemble` / `auto`) so callers can pick one, or ensemble all of them by averaging softmax outputs. A `/stats` endpoint exposes dataset aggregates for the dashboard.
 
 ### The web app (Next.js)
 
@@ -28,16 +32,16 @@ The frontend is the analyst-facing piece. It has a landing page that explains th
 
 ## Current progress
 
-- **Working end-to-end:** four years of real NVD data (2023–2026, ~126k unique CVEs) are in `python/data/raw/` and auto-discovered by the loader. The FastAPI server loads them on startup, fits a TF-IDF retrieval index, and serves `/analyze`, `/analyze/batch`, `/models`, `/stats`, and `/health`. The Next.js `/api/analyze`, `/api/models`, and `/api/stats` routes proxy to it.
-- **Analyzer UI:** paste any description, pick which model to use from a dropdown (**Auto**, **CNN**, **LSTM**, **BERT**, **Ensemble (all)**), get back a summary card (type / severity / CWE / confidence), per-class score bars for each task, the top-K most similar CVEs from the NVD corpus with animated similarity bars, and buttons to download the full report as JSON, Markdown, or print-to-PDF. The result header shows exactly which model produced the prediction, e.g. `Source · ensemble · Ensemble (cnn + lstm)`.
-- **Dashboard UI:** real stats from the loaded corpus — total CVEs, severity distribution, top vulnerability types, top CWEs, CVSSv3 base-score histogram, per-year CVE volume, recent CVEs table. All charts animate on scroll via framer-motion.
-- **Inference modes:** the API auto-loads every checkpoint it finds under `checkpoints/` (`final_{cnn,lstm,bert}.pt` first, then `best_{cnn,lstm,bert}.pt`). At request time the caller chooses:
-  - `cnn` / `lstm` / `bert` — run that specific encoder
-  - `ensemble` — average softmax distributions across **all** loaded models
+- **Working end-to-end:** Four years of real NVD data (2023–2026, 116,288 unique CVEs) are in `server/data/raw/` and auto-discovered by the loader. The FastAPI server loads them on startup, fits a TF-IDF retrieval index, and serves `/analyze`, `/analyze/batch`, `/models`, `/stats`, and `/health`. The Next.js `/api/analyze`, `/api/models`, and `/api/stats` routes proxy to it.
+- **Analyzer UI:** Paste any description, pick which model to use from a dropdown (**Auto**, **CNN**, **LSTM**, **GRU**, **RCNN**, **TextGCN**, **BERT**, **SecureBERT**, **Ensemble (all)**), get back a summary card (severity / CWE / confidence), per-class score bars for each task, the top-K most similar CVEs from the NVD corpus with animated similarity bars, and buttons to download the full report as JSON, Markdown, or print-to-PDF. The result header shows exactly which model produced the prediction, e.g. `Source · ensemble · Ensemble (cnn + lstm + gru + rcnn + textgcn + bert + securebert)`.
+- **Dashboard UI:** Real stats from the loaded corpus — total CVEs, severity distribution, top CWEs, CVSSv3 base-score histogram, per-year CVE volume, recent CVEs table. All charts animate on scroll via framer-motion.
+- **Inference modes:** The API auto-loads every checkpoint it finds under `checkpoints/` (`cnn_best.pt`, `lstm_best.pt`, `gru_best.pt`, `rcnn_best.pt`, `textgcn_best.pt`, `bert_best.pt`, `securebert_best.pt`). At request time the caller chooses:
+  - `cnn` / `lstm` / `gru` / `rcnn` / `textgcn` / `bert` / `securebert` — run that specific encoder
+  - `ensemble` — average softmax distributions across **all** loaded models (all 7 if available)
   - `auto` (default) — ensemble if ≥2 models are loaded, otherwise whichever single model is loaded
   - `retrieval` — skip the neural model entirely and use only TF-IDF retrieval
   Regardless of choice, TF-IDF retrieval *always* runs too and the top-K similar CVEs are returned alongside the neural prediction.
-- **Checkpoints on disk right now:** `best_cnn.pt` and `best_lstm.pt` (trained locally). `best_bert.pt` is in progress — once it lands the UI dropdown picks it up automatically on the next server restart.
+- **All 7 models trained:** CNN, LSTM, GRU, RCNN, TextGCN, BERT, and SecureBERT checkpoints are available. All trained on GPU (NVIDIA RTX 3050) for 20 epochs with early stopping (patience 5). Best validation accuracies: SecureBERT (73.70% severity), LSTM (72.70% CWE).
 
 ## How to run it
 
